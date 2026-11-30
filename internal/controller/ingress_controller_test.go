@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
@@ -544,4 +545,109 @@ func TestIngressReconciler_Reconcile_CleansUpStaleSecurityPolicy(t *testing.T) {
 
 func ptr[T any](v T) *T {
 	return &v
+}
+
+func newStatusTestReconciler(t *testing.T, objs ...client.Object) (*IngressReconciler, client.Client) {
+	t.Helper()
+	scheme := setupScheme()
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(objs...).
+		WithStatusSubresource(&networkingv1.Ingress{}, &gatewayv1.Gateway{}).
+		Build()
+	cfg := &config.Config{
+		GatewayName:      "test-gateway",
+		GatewayNamespace: "envoy-gateway",
+		IngressClass:     "nginx",
+	}
+	return &IngressReconciler{Client: c, Scheme: scheme, Config: cfg, Converter: converter.New(cfg)}, c
+}
+
+func testGateway(addresses ...string) *gatewayv1.Gateway {
+	gw := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-gateway", Namespace: "envoy-gateway"},
+	}
+	for _, a := range addresses {
+		gw.Status.Addresses = append(gw.Status.Addresses, gatewayv1.GatewayStatusAddress{
+			Type:  ptr(gatewayv1.IPAddressType),
+			Value: a,
+		})
+	}
+	return gw
+}
+
+func testIngress(name, class string, statusIPs ...string) *networkingv1.Ingress {
+	ing := &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+	}
+	if class != "" {
+		ing.Spec.IngressClassName = ptr(class)
+	}
+	for _, ip := range statusIPs {
+		ing.Status.LoadBalancer.Ingress = append(ing.Status.LoadBalancer.Ingress,
+			networkingv1.IngressLoadBalancerIngress{IP: ip})
+	}
+	return ing
+}
+
+func TestUpdateIngressStatus_SetsGatewayAddress(t *testing.T) {
+	r, c := newStatusTestReconciler(t, testGateway("192.0.2.30"), testIngress("app", "nginx"))
+	ctx := context.Background()
+
+	var ing networkingv1.Ingress
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "app"}, &ing); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.updateIngressStatus(ctx, &ing); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "app"}, &ing); err != nil {
+		t.Fatal(err)
+	}
+	if got := ing.Status.LoadBalancer.Ingress; len(got) != 1 || got[0].IP != "192.0.2.30" {
+		t.Errorf("expected status IP 192.0.2.30, got %+v", got)
+	}
+}
+
+func TestUpdateIngressStatus_KeepsStatusWhenGatewayHasNoAddress(t *testing.T) {
+	r, c := newStatusTestReconciler(t, testGateway(), testIngress("app", "nginx", "192.0.2.30"))
+	ctx := context.Background()
+
+	var ing networkingv1.Ingress
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "app"}, &ing); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.updateIngressStatus(ctx, &ing); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "app"}, &ing); err != nil {
+		t.Fatal(err)
+	}
+	if got := ing.Status.LoadBalancer.Ingress; len(got) != 1 || got[0].IP != "192.0.2.30" {
+		t.Errorf("expected status to be preserved, got %+v", got)
+	}
+}
+
+func TestIngressesForGateway(t *testing.T) {
+	r, _ := newStatusTestReconciler(t,
+		testIngress("managed-a", "nginx"),
+		testIngress("managed-b", "nginx"),
+		testIngress("other-class", "tailscale"),
+	)
+	ctx := context.Background()
+
+	reqs := r.ingressesForGateway(ctx, testGateway("192.0.2.30"))
+	got := map[string]bool{}
+	for _, req := range reqs {
+		got[req.Name] = true
+	}
+	if len(reqs) != 2 || !got["managed-a"] || !got["managed-b"] {
+		t.Errorf("expected requests for managed-a and managed-b only, got %+v", reqs)
+	}
+
+	other := testGateway("192.0.2.30")
+	other.Name = "some-other-gateway"
+	if reqs := r.ingressesForGateway(ctx, other); len(reqs) != 0 {
+		t.Errorf("expected no requests for an unrelated Gateway, got %+v", reqs)
+	}
 }
