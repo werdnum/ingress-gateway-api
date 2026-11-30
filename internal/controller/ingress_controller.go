@@ -14,7 +14,9 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
@@ -768,6 +770,14 @@ func (r *IngressReconciler) updateIngressStatus(ctx context.Context, ingress *ne
 		lbIngress = append(lbIngress, ing)
 	}
 
+	// A Gateway with no addresses is usually transient (e.g. its proxy pods are
+	// being rescheduled). Keep the last known address rather than blanking the
+	// status; the Gateway watch re-reconciles every Ingress once it changes.
+	if len(lbIngress) == 0 {
+		logger.V(1).Info("Gateway has no addresses, leaving Ingress status unchanged")
+		return nil
+	}
+
 	// Check if status needs updating
 	if ingressStatusEqual(ingress.Status.LoadBalancer.Ingress, lbIngress) {
 		return nil
@@ -808,5 +818,32 @@ func (r *IngressReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&egv1alpha1.ClientTrafficPolicy{}).
 		Owns(&egv1alpha1.SecurityPolicy{}).
 		Owns(&gatewayv1.BackendTLSPolicy{}).
+		// Ingress status mirrors the Gateway's addresses, so re-reconcile all
+		// Ingresses when the Gateway changes.
+		Watches(&gatewayv1.Gateway{}, handler.EnqueueRequestsFromMapFunc(r.ingressesForGateway)).
 		Complete(r)
+}
+
+// ingressesForGateway maps an event on the configured Gateway to reconcile
+// requests for every Ingress this controller manages.
+func (r *IngressReconciler) ingressesForGateway(ctx context.Context, obj client.Object) []reconcile.Request {
+	if obj.GetName() != r.Config.GatewayName || obj.GetNamespace() != r.Config.GatewayNamespace {
+		return nil
+	}
+
+	var ingresses networkingv1.IngressList
+	if err := r.List(ctx, &ingresses); err != nil {
+		log.FromContext(ctx).Error(err, "failed to list Ingresses for Gateway change")
+		return nil
+	}
+
+	requests := make([]reconcile.Request, 0, len(ingresses.Items))
+	for i := range ingresses.Items {
+		ingress := &ingresses.Items[i]
+		if !r.shouldProcess(ingress) {
+			continue
+		}
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ingress)})
+	}
+	return requests
 }
